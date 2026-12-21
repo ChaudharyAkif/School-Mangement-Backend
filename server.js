@@ -45,7 +45,7 @@ initMonitoring();
   // ATTENDANCE (sirf ek baar)
   app.use("/api/attendance", attendanceRoutes);
   app.use("/api/teacher-attendance", teacherAttendanceRoutes);
-
+app.use("/api/staff", require("./routes/staffRoutes.js"));
   // SCHOOL CALENDAR
   app.use("/api/school-events", schoolEventRoutes);
 

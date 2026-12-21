@@ -1,0 +1,177 @@
+const mongoose = require("mongoose");
+const User = require("../models/User");
+const Class = require("../models/Class");
+const School = require("../models/School");
+const Student = require("../models/Student");
+const TeacherAttendance = require("../models/TeacherAttendance");
+const {
+  parseDate,
+  todayString,
+  getMonthInfo,
+  isOffRecord,
+} = require("../utils/schoolCalendar");
+
+// School admin: school ke sab teachers
+// Principal: apne teachers + school admin ke banaye hue (principalId null)
+const getTeacherScope = (req) => {
+  const filter = { schoolId: req.user.schoolId, role: "teacher" };
+
+  if (req.user.role === "principal") {
+    filter.$or = [{ principalId: req.user.id }, { principalId: null }];
+  }
+
+  return filter;
+};
+
+const findTeacher = (req) => {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) return null;
+  return User.findOne({ ...getTeacherScope(req), _id: req.params.id });
+};
+
+const fail = (res, status, message) =>
+  res.status(status).json({ success: false, message });
+
+// ---------- ALL TEACHERS (class, school, aaj ki attendance) ----------
+const getTeachersOverview = async (req, res) => {
+  try {
+    const { schoolId } = req.user;
+
+    const [school, teachers] = await Promise.all([
+      School.findById(schoolId).select("name address phone email").lean(),
+      User.find(getTeacherScope(req))
+        .select("-password")
+        .sort({ name: 1 })
+        .lean(),
+    ]);
+
+    const teacherIds = teachers.map((t) => t._id);
+    const principalIds = teachers.map((t) => t.principalId).filter(Boolean);
+
+    const [classes, records, principals] = await Promise.all([
+      Class.find({ schoolId, isActive: true, teacherId: { $in: teacherIds } })
+        .select("name section teacherId")
+        .lean(),
+      TeacherAttendance.find({
+        schoolId,
+        date: parseDate(todayString()),
+        teacherId: { $in: teacherIds },
+      }).lean(),
+      User.find({ schoolId, _id: { $in: principalIds } })
+        .select("name email")
+        .lean(),
+    ]);
+
+    const statusMap = new Map(
+      records.map((r) => [String(r.teacherId), r.status]),
+    );
+    const principalMap = new Map(principals.map((p) => [String(p._id), p]));
+
+    return res.status(200).json({
+      success: true,
+      school,
+      count: teachers.length,
+      teachers: teachers.map((t) => ({
+        ...t,
+        principal: principalMap.get(String(t.principalId)) || null,
+        classes: classes
+          .filter((c) => String(c.teacherId) === String(t._id))
+          .map((c) => ({ _id: c._id, name: c.name, section: c.section })),
+        todayStatus: statusMap.get(String(t._id)) || null,
+      })),
+    });
+  } catch (error) {
+    return fail(res, 500, error.message);
+  }
+};
+
+// ---------- SINGLE TEACHER DETAIL ----------
+// ?month=YYYY-MM (optional, default current month)
+const getTeacherDetail = async (req, res) => {
+  try {
+    const { schoolId } = req.user;
+    const month = req.query.month || todayString().slice(0, 7);
+
+    const query = findTeacher(req);
+    const teacher = query && (await query.select("-password").lean());
+
+    if (!teacher) return fail(res, 404, "Teacher not found.");
+
+    const info = await getMonthInfo(schoolId, month, "teachers");
+
+    if (!info) return fail(res, 400, "Valid month (YYYY-MM) is required.");
+
+    const [school, principal, classes, records] = await Promise.all([
+      School.findById(schoolId).select("name address phone email").lean(),
+      teacher.principalId
+        ? User.findOne({ _id: teacher.principalId, schoolId })
+            .select("name email")
+            .lean()
+        : null,
+      Class.find({ schoolId, isActive: true, teacherId: teacher._id })
+        .select("name section")
+        .lean(),
+      TeacherAttendance.find({
+        schoolId,
+        teacherId: teacher._id,
+        date: { $gte: info.startDate, $lt: info.endDate },
+      })
+        .select("date status")
+        .sort({ date: 1 })
+        .lean(),
+    ]);
+
+    const classesWithStudents = await Promise.all(
+      classes.map(async (c) => ({
+        ...c,
+        totalStudents: await Student.countDocuments({
+          schoolId,
+          classId: c._id,
+          isActive: true,
+        }),
+      })),
+    );
+
+    const validRecords = records.filter((r) => !isOffRecord(info, r.date));
+    const summary = { present: 0, absent: 0, leave: 0 };
+    for (const r of validRecords) summary[r.status] += 1;
+
+    return res.status(200).json({
+      success: true,
+      school,
+      teacher: { ...teacher, principal, classes: classesWithStudents },
+      attendance: {
+        month,
+        workingDays: info.workingDays,
+        ...summary,
+        records: validRecords,
+      },
+    });
+  } catch (error) {
+    return fail(res, 500, error.message);
+  }
+};
+
+// ---------- DELETE TEACHER ----------
+const removeTeacher = async (req, res) => {
+  try {
+    const teacher = await findTeacher(req);
+
+    if (!teacher) return fail(res, 404, "Teacher not found.");
+
+    // Pehle class free karo
+    await Class.updateMany(
+      { teacherId: teacher._id, schoolId: req.user.schoolId },
+      { $set: { teacherId: null } },
+    );
+
+    await User.deleteOne({ _id: teacher._id });
+
+    return res
+      .status(200)
+      .json({ success: true, message: "Teacher deleted successfully." });
+  } catch (error) {
+    return fail(res, 500, error.message);
+  }
+};
+
+module.exports = { getTeachersOverview, getTeacherDetail, removeTeacher };
