@@ -332,8 +332,140 @@ const getAttendanceReport = async (req, res) => {
   }
 };
 
+// ---------- TEST ONLY: MARK ALL STUDENTS PRESENT TODAY ----------
+const markTodayAttendance = async (req, res) => {
+  try {
+    const schoolId = req.user.schoolId;
+    const date = todayString();
+    const attendanceDate = parseDate(date);
+
+    const holiday = await getHoliday(schoolId, attendanceDate, "students");
+    if (holiday) {
+      return res.status(400).json({ success: false, message: `${holiday.title}. Students are off.` });
+    }
+
+    const classes = await Class.find({ schoolId, isActive: true }).lean();
+    const teacherOf = new Map(classes.map((c) => [String(c._id), c.teacherId]));
+    const students = await Student.find({
+      schoolId,
+      isActive: true,
+      classId: { $in: classes.map((c) => c._id) },
+    })
+      .select("_id classId")
+      .lean();
+
+    if (!students.length) {
+      return res.status(400).json({ success: false, message: "No active students found." });
+    }
+
+    // $setOnInsert: pehle se lagi attendance change nahi hogi
+    const result = await Attendance.bulkWrite(
+      students.map((s) => ({
+        updateOne: {
+          filter: { studentId: s._id, schoolId, date: attendanceDate },
+          update: {
+            $setOnInsert: {
+              classId: s.classId,
+              teacherId: teacherOf.get(String(s.classId)) || null,
+              markedBy: req.user.id,
+              status: "present",
+            },
+          },
+          upsert: true,
+        },
+      })),
+    );
+
+    return res.status(200).json({
+      success: true,
+      date,
+      totalStudents: students.length,
+      newlyMarked: result.upsertedCount,
+    });
+  } catch (error) {
+    console.error("Mark Today Error:", error);
+    return res.status(500).json({ success: false, message: "Server error while saving attendance." });
+  }
+};
+
+const getTodaySummary = async (req, res) => {
+  try {
+    const schoolId = req.user.schoolId;
+    const date = todayString();
+    const attendanceDate = parseDate(date);
+
+    const classes = await Class.find({ schoolId, isActive: true }).select("_id").lean();
+    const [holiday, records] = await Promise.all([
+      getHoliday(schoolId, attendanceDate, "students"),
+      Attendance.find({
+        schoolId,
+        date: attendanceDate,
+        classId: { $in: classes.map((c) => c._id) },
+      }).select("classId status").lean(),
+    ]);
+
+    const students = { marked: 0, present: 0, absent: 0, leave: 0 };
+    const absentByClass = {};
+    records.forEach((r) => {
+      students.marked += 1;
+      students[r.status] += 1;
+      if (r.status === "absent") {
+        absentByClass[r.classId] = (absentByClass[r.classId] || 0) + 1;
+      }
+    });
+
+    return res.json({ success: true, date, studentsOff: Boolean(holiday), students, absentByClass });
+  } catch (error) {
+    console.error("Today Summary Error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+const getMyClasses = async (req, res) => {
+  try {
+    const classes = await Class.find({
+      schoolId: req.user.schoolId,
+      isActive: true,
+      ...(req.user.role === "teacher" ? { teacherId: req.user.id } : {}),
+    }).lean();
+
+    return res.json({ success: true, classes });
+  } catch (error) {
+    console.error("My Classes Error:", error);
+    return res.status(500).json({ success: false, message: "Server error while loading classes." });
+  }
+};
+
+const getClassStudents = async (req, res) => {
+  try {
+    const classData = await getAllowedClass(req, req.query.classId);
+
+    if (!classData) {
+      return res.status(403).json({ success: false, message: "You cannot access this class." });
+    }
+
+    const students = await Student.find({
+      classId: classData._id,
+      schoolId: req.user.schoolId,
+      isActive: true,
+    })
+      .select("name rollNumber fatherName")
+      .sort({ rollNumber: 1 })
+      .lean();
+
+    return res.json({ success: true, students });
+  } catch (error) {
+    console.error("Class Students Error:", error);
+    return res.status(500).json({ success: false, message: "Server error while loading students." });
+  }
+};
+
 module.exports = {
+  markTodayAttendance,
   markAttendance,
   getAttendance,
   getAttendanceReport,
+  getTodaySummary,
+  getClassStudents,
+  getMyClasses
+
 };

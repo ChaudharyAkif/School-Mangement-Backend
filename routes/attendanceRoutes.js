@@ -1,20 +1,31 @@
+// FILE: routes/attendanceRoutes.js  (STUDENTS ki attendance)
 const express = require("express");
 const router = express.Router();
 
 const {
-  markTeacherAttendance,
-  getTeacherAttendance,
-  getTeacherReport,
-  getClassesReport,
-} = require("../controllers/teacherAttendanceController");
+  markAttendance,
+  getAttendance,
+  getAttendanceReport,
+  markTodayAttendance,
+  getTodaySummary,
+  getMyClasses,
+  getClassStudents,
+} = require("../controllers/attendanceController");
 
 const { protect, authorize } = require("../middleware/authMiddleware");
 
-router.use(protect, authorize("schooladmin", "principal"));
+console.log("NEW attendance routes loaded");
 
-router.post("/mark", markTeacherAttendance);
-router.get("/", getTeacherAttendance);
-router.get("/report", getTeacherReport);
-router.get("/classes-report", getClassesReport);
+router.use(protect);
+
+const staff = authorize("principal", "teacher");
+
+router.get("/my-classes", staff, getMyClasses);
+router.get("/students", staff, getClassStudents);
+router.post("/mark", staff, markAttendance);
+router.get("/report", staff, getAttendanceReport);
+router.get("/today-summary", authorize("principal", "schooladmin"), getTodaySummary);
+router.post("/mark-today", authorize("principal"), markTodayAttendance);
+router.get("/", staff, getAttendance);
 
 module.exports = router;
